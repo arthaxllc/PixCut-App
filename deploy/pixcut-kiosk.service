@@ -1,3 +1,5 @@
+# Template: deploy.sh fills in the @...@ placeholders below (user, app
+# directory, bind address) when it installs this unit.
 [Unit]
 Description=PixCut Kiosk Server
 After=network.target
@@ -5,9 +7,9 @@ Wants=network.target
 
 [Service]
 Type=simple
-User=sticker
-WorkingDirectory=/home/sticker/pixcut-app
-ExecStart=/home/sticker/pixcut-app/.venv/bin/python server.py --host 127.0.0.1 --port 8000
+User=@PI_USER@
+WorkingDirectory=@REMOTE_DIR@
+ExecStart=@REMOTE_DIR@/.venv/bin/python server.py --host @BIND_HOST@ --port 8000
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

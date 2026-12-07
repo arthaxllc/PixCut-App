@@ -7,7 +7,7 @@ URL="http://localhost:8000"
 USER=$(who | grep "$DISPLAY_NUM" | awk '{print $1}' | head -n1)
 
 # Kill any existing Chromium instances
-DISPLAY=$DISPLAY_NUM pkill -f chromium-browser 2>/dev/null
+DISPLAY=$DISPLAY_NUM pkill -f chromium 2>/dev/null  # matches both chromium and the older chromium-browser
 sleep 1
 
 # Disable screensaver and display power management
