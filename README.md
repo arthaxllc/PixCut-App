@@ -34,6 +34,22 @@ This repo contains three independent but related tools:
 
 If you just want to drive the printer from a Mac or PC, you only need the CLI. The kiosk and deploy script are for a dedicated touchscreen kiosk setup.
 
+### Repository layout
+
+|Path|What it is|
+|---|---|
+|`pixcut_cli.py`|CLI entry point (calls `pixcut.cli.main`)|
+|`pixcut/`|Protocol framing, USB transport, SVG/PLT conversion, image tracing and layout, job orchestration, logging|
+|`server.py`, `server.json`|Kiosk web server and its config file|
+|`static/`|Kiosk front end (HTML, JS, CSS)|
+|`deploy.sh`, `deploy/`|Raspberry Pi deploy script, udev rule, systemd unit, Chromium launcher|
+|`docs/pixcut-usb-protocol.md`|USB protocol reference|
+|`docs/agent-contract.md`|Rules for automated agents working in this repo|
+|`examples/`|Sample sticker, matching SVG cut paths, and 4×7″ sheet templates|
+|`stickers/`, `backgrounds/`|Sample sticker and background used by the kiosk|
+|`tests/`|Protocol and engine regression tests (`unittest`)|
+|`justfile`|`bootstrap`, `build`, and `check` recipes|
+
 ---
 
 ## Install
@@ -352,12 +368,21 @@ python3 pixcut_cli.py scan
 
 ---
 
-### Tests
+### Development checks
 
-Protocol/engine regressions use the standard library test runner:
+The `justfile` has the canonical recipes:
 
 ```zsh
-python3 -m unittest discover -s tests
+just bootstrap   # create .venv and install both requirements files
+just check       # syntax-check pixcut_cli.py, server.py and pixcut/*.py (same as `just build`)
+```
+
+`just test` and `just lint` are placeholders that exit with an error; no test or lint lane is wired into `just` yet.
+
+Protocol/engine regression tests live in `tests/test_protocol_regressions.py` and use the standard library runner. They need the packages from `requirements.txt` but no printer:
+
+```zsh
+.venv/bin/python -m unittest discover -s tests
 ```
 
 ---
@@ -402,7 +427,9 @@ Controls:
 python server.py [options]
 ```
 
-Defaults are read from `server.json` in the project root. CLI flags always override the config file. Admin panel changes (knife pressure, margins, perf-cut settings, background image) are written back to `server.json` automatically.
+Settings are read from `server.json` in the project root. CLI flags always override the config file. Admin panel changes (knife pressure, margins, perf-cut settings, background image) are written back to `server.json` automatically.
+
+The **Default** column below is the built-in value `server.py` uses when a key is missing. The `server.json` checked into this repo overrides two of them: `margin_mm` is `2.0` and `left_margin_mm` is `0.0`.
 
 `server.json` keys:
 
@@ -427,15 +454,15 @@ Defaults are read from `server.json` in the project root. CLI flags always overr
 |`perf_gap_mm`|`0.05`|Perf-cut gap length (full-cut segments)|
 |`bg_image`|`null`|Background image filename (from `backgrounds/`)|
 
-CLI flags (all correspond to the keys above):
+CLI flags (perf-cut and background image are set in `server.json` or the admin panel; they have no flags):
 
 |Flag|Description|
 |---|---|
 |`--config`|Path to config file (default: `server.json`)|
-
 |`--host`|Bind address|
 |`--port`|HTTP port|
 |`--stickers DIR`|Stickers directory|
+|`--backgrounds DIR`|Backgrounds directory|
 |`--dpi N`|Layout resolution|
 |`--margin MM`|Cut margin in mm|
 |`--padding MM`|Gap between stickers in mm|
@@ -491,13 +518,16 @@ Export buttons: **JPEG Image** (print-ready composite), **SVG Cutlines** (cut pa
 
 ### Network security
 
-The kiosk has no authentication. On untrusted networks (e.g. conference Wi-Fi) bind to localhost only:
+The kiosk has no authentication. Both `server.py` and the included systemd unit (`deploy/pixcut-kiosk.service`) bind to `127.0.0.1` by default, so only the Pi itself can reach it. Keep it that way on untrusted networks (e.g. conference Wi-Fi).
+
+To expose it on a trusted LAN, change the host in the installed unit and reload:
 
 ```bash
-# Bind to localhost only (edit the service file, then reload)
-sudo sed -i 's/--host [0-9.]*/--host 127.0.0.1/' /etc/systemd/system/pixcut-kiosk.service
+sudo sed -i 's/--host [0-9.]*/--host 0.0.0.0/' /etc/systemd/system/pixcut-kiosk.service
 sudo systemctl daemon-reload && sudo systemctl restart pixcut-kiosk
 ```
+
+Re-running `deploy.sh` copies the repo's unit file again, which puts the bind address back to `127.0.0.1`.
 
 To access the UI remotely when locked to localhost, SSH-tunnel it:
 
@@ -527,13 +557,15 @@ PI_HOST=mypi.local PI_USER=pi PI_PASS=yourpassword ./deploy.sh
 The script:
 
 1. rsyncs the project (excluding `.venv/`, `__pycache__/`, etc.)
-2. Installs system packages (`python3-venv`, `libusb-1.0-0`, `chromium`)
+2. Installs system packages (`python3-venv`, `python3-dev`, `libusb-1.0-0`, `chromium`)
 3. Installs udev rule + adds user to `plugdev`
 4. Creates `.venv` and installs all Python dependencies
 5. Installs and starts `pixcut-kiosk.service` (systemd)
 6. Prompts whether to auto-launch Chromium at desktop login (see below)
 
-After deploy: `http://<PI_HOST>:8000`
+After deploy the kiosk answers at `http://localhost:8000` on the Pi itself. From another machine, use the SSH tunnel shown under [Network security](#network-security), or bind to `0.0.0.0` as described there. (The summary `deploy.sh` prints at the end shows `http://<PI_HOST>:8000`, which only works after that change.)
+
+**Service user:** `deploy/pixcut-kiosk.service` runs as user `sticker` from `/home/sticker/pixcut-app`, while `deploy.sh` defaults to `PI_USER=pi` and syncs to `/home/<PI_USER>/pixcut-app`. Either deploy with `PI_USER=sticker` or edit `User=`, `WorkingDirectory=` and `ExecStart=` in the unit file before running the script.
 
 ### Chromium kiosk browser
 
