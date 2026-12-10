@@ -11,7 +11,7 @@ from .logging_utils import (
     SessionLogger, default_log_dir, ensure_logging,
     CLR_RESET, CLR_GREEN, CLR_YELLOW, CLR_CYAN, CLR_BOLD,
 )
-from .orchestrator import JobConfig, PixcutClient, run_job_session
+from .orchestrator import DEFAULT_CHUNK_DELAY_MS, JobConfig, PixcutClient, run_job_session
 from .transport import USBConfig, USBTransport, discover_pixcut, list_all_devices
 from .svg_to_plt import convert_svg_to_plt, save_plt
 
@@ -205,6 +205,10 @@ def cmd_send(args: argparse.Namespace) -> None:
     else:
         if result.get("error"):
             log.error("\033[31mJob error: %s\033[0m", result.get("error"))
+            if result.get("message"):
+                log.error("\033[31m%s\033[0m", result["message"])
+            if result.get("detail"):
+                log.error("detail: %s", result["detail"])
             info = result.get("last_info")
             props = result.get("last_props")
             big = result.get("big_data")
@@ -367,7 +371,7 @@ def cmd_layout(args: argparse.Namespace) -> None:
     touching the printer.  Pass the outputs directly to `send --jpg ... --plt ...`.
     """
     ensure_logging(verbose=getattr(args, "verbose", False))
-    from .image_to_cut import add_printer_margins, process_images
+    from .image_to_cut import add_printer_margins, encode_print_jpeg, process_images
 
     img_paths = [Path(p) for p in args.images] * max(1, args.repeat)
     out_dir = Path(args.out_dir)
@@ -402,7 +406,10 @@ def cmd_layout(args: argparse.Namespace) -> None:
         plt_path = out_dir / f"layout{suffix}.plt"
         svg_path = out_dir / f"layout{suffix}_cut.svg"
 
-        add_printer_margins(result.composite).save(str(jpg_path), "JPEG", quality=95)
+        jpg_bytes, jpg_quality = encode_print_jpeg(add_printer_margins(result.composite), quality=95)
+        jpg_path.write_bytes(jpg_bytes)
+        if jpg_quality != 95:
+            log.info("Print JPEG quality stepped to %d to fit transfer budget (%d bytes).", jpg_quality, len(jpg_bytes))
         plt_path.write_text(result.cut_plt, encoding="ascii")
         svg_path.write_text(result.cut_svg, encoding="utf-8")
 
@@ -615,8 +622,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap_send.add_argument(
         "--chunk-delay-ms",
         type=int,
-        default=120,
-        help="delay in milliseconds between data chunks (default 120ms, similar to native app pacing)",
+        default=DEFAULT_CHUNK_DELAY_MS,
+        help=(
+            f"delay in milliseconds between data chunks after each ACK (default {DEFAULT_CHUNK_DELAY_MS}ms; "
+            "120ms matches native captures but field reports saw transfer-status 3 at that pace)"
+        ),
     )
     ap_send.add_argument(
         "--extlen",

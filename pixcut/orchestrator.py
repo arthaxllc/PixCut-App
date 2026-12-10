@@ -16,6 +16,25 @@ from .transport import USBConfig, USBTransport
 
 log = logging.getLogger("pixcut.orchestrator")
 MAX_JPG_BYTES = 1024 * 1024  # ~1 MiB device limit observed
+# Soft transfer budget: field reports saw transfer-status 3 with a ~757 KB JPEG,
+# while ~470 KB sheets transferred reliably.
+JPG_TRANSFER_TARGET_BYTES = 500_000
+
+# Pause after each ACKed data chunk.  Native captures pace at ~100-130 ms, but a
+# field report (DHP700, fw 1.0.34_0073) saw transfer-status 3 / garbled output at
+# 120 ms and no further failures over weeks of daily use at 250 ms.
+DEFAULT_CHUNK_DELAY_MS = 250
+
+# A failed transfer leaves the printer stuck busy (printer-state 40); field
+# reports say it does not recover until it is power-cycled.
+TRANSFER_FAILED_MESSAGE = (
+    "Transfer to the printer failed. "
+    "Turn the printer off and on again before retrying."
+)
+
+
+class TransferError(RuntimeError):
+    """A document upload (cmd data) failed part-way through."""
 
 # Known printer error codes from firmware/source analysis and observed sessions.
 # Wire format for printer-state-alerts is commonly "::CODE" (e.g. "::8102").
@@ -164,7 +183,7 @@ class JobConfig:
     hash_method: int = 1  # 1 observed in captures (SHA1-length hashes)
     hash_value: Optional[str] = None  # override print hash
     cut_hash_value: Optional[str] = None  # override cut hash
-    chunk_delay_ms: int = 120  # optional delay between chunk sends (ms); native captures ~120ms
+    chunk_delay_ms: int = DEFAULT_CHUNK_DELAY_MS  # pause after each ACKed chunk (ms); see DEFAULT_CHUNK_DELAY_MS
     extlen: int = 4075  # chunk EXTLEN (full 4096 transfer with header; tail chunk may be smaller)
     ack_timeout_s: float = 10.0  # timeout waiting for chunk OK
     heartbeat_interval_s: float = 5.0  # keep-alive ping interval
@@ -294,25 +313,34 @@ def _prepare_jpg_for_printer(jpg_bytes: bytes, media_size: int) -> bytes:
         padded = Image.new("RGB", padded_size, (255, 255, 255))
         padded.paste(rgb, (8, 14))
 
-        smallest = None
-        for quality in (95, 92, 90, 85, 80, 75, 70, 65, 60, 55, 50, 45):
-            out = io.BytesIO()
-            padded.save(out, format="JPEG", quality=quality)
-            data = out.getvalue()
-            smallest = data
-            if len(data) <= MAX_JPG_BYTES:
-                log.info(
-                    "Padded JPEG from %sx%s to %sx%s for printer registration (quality=%s, %s bytes).",
-                    logical_size[0], logical_size[1], padded_size[0], padded_size[1], quality, len(data),
-                )
-                return data
-        return smallest if smallest is not None else jpg_bytes
+        from .image_to_cut import encode_print_jpeg
+
+        data, quality = encode_print_jpeg(
+            padded,
+            quality=95,
+            target_bytes=JPG_TRANSFER_TARGET_BYTES,
+            max_bytes=MAX_JPG_BYTES,
+        )
+        log.info(
+            "Padded JPEG from %sx%s to %sx%s for printer registration (quality=%s, %s bytes).",
+            logical_size[0], logical_size[1], padded_size[0], padded_size[1], quality, len(data),
+        )
+        return data
 
 
 def _completion_confirmed(
     *, print_only: bool, cut_started: bool, completion_reported: bool, idle_polls: int
 ) -> bool:
     return completion_reported and idle_polls >= 3 and (print_only or cut_started)
+
+
+# printer-state values that cannot accept a new job (busy "40" and error "60"
+# are handled separately with more specific messages).  Ready "20" and sleep
+# "30" are accepted; the printer is not known to reject jobs while asleep.
+NOT_READY_PRINTER_STATES = {
+    "10": "initializing",
+    "50": "powered off",
+}
 
 
 class PixcutClient:
@@ -527,7 +555,7 @@ class PixcutClient:
                         log.info("%s chunk %d: sent full packet ep=0x%02x len=%d", label_prefix, idx, ep_out, len(packet))
                 except Exception as e:
                     log.error("write failed on chunk %d len=%d: %s", idx, len(packet), e)
-                    raise
+                    raise TransferError(f"write failed on {label_prefix} chunk {idx}: {e}") from e
                 # Read ack (device sometimes responds without newline; scan for OK token)
                 ack_buf = bytearray()
                 deadline = time.time() + ack_timeout
@@ -557,7 +585,9 @@ class PixcutClient:
                             # If we caught an error event, raise immediately
                             if obj.get("method") == "event.rpt_err":
                                 log.error("device error during data: %s", obj)
-                                return base_idx + len(chunks)
+                                raise TransferError(
+                                    f"device reported an error during {label_prefix} chunk {idx}: {obj}"
+                                )
                             # Remove the consumed JSON bytes from the buffer so we can find the ACK
                             del ack_buf[:end]
 
@@ -566,17 +596,17 @@ class PixcutClient:
 
                     # Guard against buffer bloat if we can't parse (e.g. huge garbage)
                     if len(ack_buf) > 4096:
-                        raise RuntimeError(f"buffer full waiting for chunk {idx} ACK: {ack_buf[:100]!r}...")
+                        raise TransferError(f"buffer full waiting for chunk {idx} ACK: {ack_buf[:100]!r}...")
 
                 ack_bytes = bytes(ack_buf)
                 self.logger.log_bytes("in", f"{label_prefix}-ack-{idx:04d}", ack_bytes)
                 if not ack_bytes:
-                    raise RuntimeError(f"no ack for chunk {idx}")
+                    raise TransferError(f"no ack for {label_prefix} chunk {idx}")
                 elif b"ER" in ack_bytes:
                     err_msg = ack_bytes.decode("utf-8", errors="replace").strip()
-                    raise RuntimeError(f"device returned error for chunk {idx}: {err_msg}")
+                    raise TransferError(f"device returned error for {label_prefix} chunk {idx}: {err_msg}")
                 elif b"OK" not in ack_bytes:
-                    raise RuntimeError(f"unexpected ack for chunk {idx}: {ack_bytes!r}")
+                    raise TransferError(f"unexpected ack for {label_prefix} chunk {idx}: {ack_bytes!r}")
                 else:
                     if self.verbose:
                         log.info("%s chunk %d: received ACK ep=0x%02x len=%d: %r", label_prefix, idx, ep_in, len(ack_bytes), ack_bytes)
@@ -624,6 +654,12 @@ class PixcutClient:
     def _enforce_jpg_size(self, jpg_bytes: bytes):
         if len(jpg_bytes) > MAX_JPG_BYTES:
             raise ValueError(f"JPEG is {len(jpg_bytes)} bytes; device limit is ~1 MiB.")
+        if len(jpg_bytes) > JPG_TRANSFER_TARGET_BYTES:
+            log.warning(
+                "JPEG is %d bytes; transfers above ~%d KB have failed with transfer-status 3 "
+                "on some printers. Consider a lower JPEG quality.",
+                len(jpg_bytes), JPG_TRANSFER_TARGET_BYTES // 1000,
+            )
 
     def create_print_job(self, jpg_path: Path, job_cfg: JobConfig) -> Tuple[int, dict]:
         jpg_bytes = _prepare_jpg_for_printer(Path(jpg_path).read_bytes(), job_cfg.media_size)
@@ -1006,8 +1042,14 @@ class PixcutClient:
                 if not self.verbose:
                     sys.stdout.write("\n")
                     sys.stdout.flush()
-                log.error("Job transfer failed (transfer-status=3).")
-                return {"last_info": info, "last_props": props, "error": "transfer_failed", "alerts": alerts}
+                log.error("Job transfer failed (transfer-status=3). %s", TRANSFER_FAILED_MESSAGE)
+                return {
+                    "last_info": info,
+                    "last_props": props,
+                    "error": "transfer_failed",
+                    "message": TRANSFER_FAILED_MESSAGE,
+                    "alerts": alerts,
+                }
 
             if job_state == 7:
                 if not self.verbose:
@@ -1109,7 +1151,19 @@ class PixcutClient:
                 except Exception:
                     active_job = None
                 suffix = f" (active job-id={active_job})" if active_job else ""
-                raise RuntimeError(f"Printer is busy{suffix}. Wait for the current job to finish or cancel it before starting another.")
+                raise RuntimeError(
+                    f"Printer is busy{suffix}. Wait for the current job to finish or cancel it before starting another. "
+                    "If it stays busy after a failed transfer, turn the printer off and on again."
+                )
+
+            if printer_state in NOT_READY_PRINTER_STATES:
+                raise RuntimeError(
+                    f"Printer is not ready ({NOT_READY_PRINTER_STATES[printer_state]}, printer-state={printer_state}). "
+                    "Wait until it reports ready before starting a job."
+                )
+
+            if printer_state not in (None, "20", "30", "60"):
+                log.warning("Printer reported unrecognised printer-state=%s; continuing.", printer_state)
 
             if printer_state != "60":
                 return
@@ -1173,7 +1227,16 @@ def run_job_session(
                 raise ValueError("combo mode requires --jpg and --plt/--svg")
             job_id, payloads = client.create_combo_job(jpg_path, plt_path, job_cfg)
         log.info("job-id assigned: %s", job_id)
-        client.upload_documents(payloads, job_id=job_id)
+        try:
+            client.upload_documents(payloads, job_id=job_id)
+        except TransferError as e:
+            log.error("upload aborted: %s. %s", e, TRANSFER_FAILED_MESSAGE)
+            return {
+                "job_id": job_id,
+                "error": "transfer_failed",
+                "message": TRANSFER_FAILED_MESSAGE,
+                "detail": str(e),
+            }
         if mode == "print":
             client.confirm_job(job_id)
         try:
