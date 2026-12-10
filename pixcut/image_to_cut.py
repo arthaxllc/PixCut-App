@@ -1121,7 +1121,15 @@ class LayoutCanvas:
                 bg = _PIL_Image.new("RGBA", canvas.size, (255, 255, 255, 255))
         else:
             bg = _PIL_Image.new("RGBA", canvas.size, (255, 255, 255, 255))
-        result = _PIL_Image.alpha_composite(bg, canvas).convert("RGB")
+        # Keep the print raster edge aligned with the cut path: discard soft
+        # alpha before compositing so partially transparent pixels cannot tint
+        # the printed edge.
+        print_canvas = canvas.copy()
+        print_alpha = print_canvas.getchannel("A").point(
+            lambda value: 255 if value >= 128 else 0
+        )
+        print_canvas.putalpha(print_alpha)
+        result = _PIL_Image.alpha_composite(bg, print_canvas).convert("RGB")
         if printer_pad:
             result = add_printer_margins(result)
         buf = io.BytesIO()
