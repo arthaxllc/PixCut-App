@@ -42,7 +42,7 @@ If you just want to drive the printer from a Mac or PC, you only need the CLI. T
 |`pixcut/`|Protocol framing, USB transport, SVG/PLT conversion, image tracing and layout, job orchestration, logging|
 |`server.py`, `server.json`|Kiosk web server and its config file|
 |`static/`|Kiosk front end (HTML, JS, CSS)|
-|`deploy.sh`, `deploy/`|Raspberry Pi deploy script, udev rule, systemd unit, Chromium launcher|
+|`deploy.sh`, `deploy/`|Raspberry Pi deploy script, udev rule, systemd unit template, Chromium launcher|
 |`docs/pixcut-usb-protocol.md`|USB protocol reference|
 |`docs/agent-contract.md`|Rules for automated agents working in this repo|
 |`examples/`|Sample sticker, matching SVG cut paths, and 4×7″ sheet templates|
@@ -518,16 +518,15 @@ Export buttons: **JPEG Image** (print-ready composite), **SVG Cutlines** (cut pa
 
 ### Network security
 
-The kiosk has no authentication. Both `server.py` and the included systemd unit (`deploy/pixcut-kiosk.service`) bind to `127.0.0.1` by default, so only the Pi itself can reach it. Keep it that way on untrusted networks (e.g. conference Wi-Fi).
+The kiosk has no authentication. `server.py` and the systemd unit that `deploy.sh` installs bind to `127.0.0.1` by default, so only the Pi itself can reach it. Keep it that way on untrusted networks (e.g. conference Wi-Fi).
 
-To expose it on a trusted LAN, change the host in the installed unit and reload:
+To expose it on a trusted LAN, deploy with `PI_BIND`:
 
 ```bash
-sudo sed -i 's/--host [0-9.]*/--host 0.0.0.0/' /etc/systemd/system/pixcut-kiosk.service
-sudo systemctl daemon-reload && sudo systemctl restart pixcut-kiosk
+PI_BIND=0.0.0.0 ./deploy.sh
 ```
 
-Re-running `deploy.sh` copies the repo's unit file again, which puts the bind address back to `127.0.0.1`.
+The bind address is set each time `deploy.sh` runs, so a later deploy without `PI_BIND` puts it back to `127.0.0.1`.
 
 To access the UI remotely when locked to localhost, SSH-tunnel it:
 
@@ -563,9 +562,9 @@ The script:
 5. Installs and starts `pixcut-kiosk.service` (systemd)
 6. Prompts whether to auto-launch Chromium at desktop login (see below)
 
-After deploy the kiosk answers at `http://localhost:8000` on the Pi itself. From another machine, use the SSH tunnel shown under [Network security](#network-security), or bind to `0.0.0.0` as described there. (The summary `deploy.sh` prints at the end shows `http://<PI_HOST>:8000`, which only works after that change.)
+After deploy the kiosk answers at `http://localhost:8000` on the Pi itself, and the summary `deploy.sh` prints shows the SSH tunnel for reaching it from another machine. With `PI_BIND=0.0.0.0` it shows `http://<PI_HOST>:8000` instead.
 
-**Service user:** `deploy/pixcut-kiosk.service` runs as user `sticker` from `/home/sticker/pixcut-app`, while `deploy.sh` defaults to `PI_USER=pi` and syncs to `/home/<PI_USER>/pixcut-app`. Either deploy with `PI_USER=sticker` or edit `User=`, `WorkingDirectory=` and `ExecStart=` in the unit file before running the script.
+**Service unit:** `deploy/pixcut-kiosk.service` is a template. `deploy.sh` fills in `PI_USER`, the app directory (`/home/<PI_USER>/pixcut-app`) and the bind address when it installs the unit, so the service always runs as the user you deployed with.
 
 ### Chromium kiosk browser
 
