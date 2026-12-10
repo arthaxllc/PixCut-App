@@ -334,11 +334,13 @@ def _completion_confirmed(
     return completion_reported and idle_polls >= 3 and (print_only or cut_started)
 
 
-# printer-state values that cannot accept a new job (busy "40" and error "60"
-# are handled separately with more specific messages).  Ready "20" and sleep
-# "30" are accepted; the printer is not known to reject jobs while asleep.
+# Preflight starts a job only when printer-state is exactly "20" (ready).
+# Busy "40" and error "60" get specific messages; these labels name the other
+# known states, and anything else (including a missing value) is refused too.
+READY_PRINTER_STATE = "20"
 NOT_READY_PRINTER_STATES = {
     "10": "initializing",
+    "30": "asleep - wake the printer",
     "50": "powered off",
 }
 
@@ -1124,8 +1126,8 @@ class PixcutClient:
 
     def preflight(self) -> None:
         """
-        Warm up identity/state and refuse a new job when the printer is busy
-        or already in an error state.
+        Warm up identity/state and refuse a new job unless the printer
+        explicitly reports ready (printer-state "20").
         """
         seq = [
             {"id": 101, "method": "get-prop", "params": ["firmware-revision", "hardware-revision", "model", "sku"]},
@@ -1140,34 +1142,34 @@ class PixcutClient:
 
         try:
             state_resp = self.ping_printer_state()
-            props = state_resp.get("result") if state_resp else None
-            printer_state = _scalar_string(props[0]) if isinstance(props, list) and props else None
-            printer_sub_state = _int_value(props[1]) if isinstance(props, list) and len(props) > 1 else 0
-            alerts = props[2] if isinstance(props, list) and len(props) > 2 else None
+        except Exception as e:
+            raise RuntimeError(
+                f"Could not read printer state before starting the job ({e}). "
+                "Check the connection and that the printer is on and ready."
+            ) from e
+        props = state_resp.get("result") if state_resp else None
+        printer_state = _scalar_string(props[0]) if isinstance(props, list) and props else None
+        printer_sub_state = _int_value(props[1]) if isinstance(props, list) and len(props) > 1 else 0
+        alerts = props[2] if isinstance(props, list) and len(props) > 2 else None
 
-            if printer_state == "40":
-                try:
-                    active_job = self.discover_active_job_id()
-                except Exception:
-                    active_job = None
-                suffix = f" (active job-id={active_job})" if active_job else ""
-                raise RuntimeError(
-                    f"Printer is busy{suffix}. Wait for the current job to finish or cancel it before starting another. "
-                    "If it stays busy after a failed transfer, turn the printer off and on again."
-                )
+        # Only an explicit ready report may start a job (issue #2): a printer
+        # left busy by a failed transfer, asleep, starting up, off, or in an
+        # unknown state is refused rather than guessed at.
+        if printer_state == READY_PRINTER_STATE:
+            return
 
-            if printer_state in NOT_READY_PRINTER_STATES:
-                raise RuntimeError(
-                    f"Printer is not ready ({NOT_READY_PRINTER_STATES[printer_state]}, printer-state={printer_state}). "
-                    "Wait until it reports ready before starting a job."
-                )
+        if printer_state == "40":
+            try:
+                active_job = self.discover_active_job_id()
+            except Exception:
+                active_job = None
+            suffix = f" (active job-id={active_job})" if active_job else ""
+            raise RuntimeError(
+                f"Printer is busy{suffix}. Wait for the current job to finish or cancel it before starting another. "
+                "If it stays busy after a failed transfer, turn the printer off and on again."
+            )
 
-            if printer_state not in (None, "20", "30", "60"):
-                log.warning("Printer reported unrecognised printer-state=%s; continuing.", printer_state)
-
-            if printer_state != "60":
-                return
-
+        if printer_state == "60":
             codes = _extract_alert_codes(alerts)
             desc = _describe_alerts(alerts) or _describe_error_sub_state(printer_sub_state)
             if codes and codes.issubset(RECOVERABLE_ERROR_CODES):
@@ -1179,10 +1181,17 @@ class PixcutClient:
                 f"Printer is in an error state and cannot accept jobs"
                 f"{': ' + desc if desc else f' (sub={printer_sub_state} alerts={alerts})'}."
             )
-        except RuntimeError:
-            raise
-        except Exception as e:
-            log.warning("preflight state check failed: %s", e)
+
+        if printer_state is None:
+            raise RuntimeError(
+                f"Printer did not report its state (response={state_resp!r}). "
+                "Wait until it reports ready before starting a job."
+            )
+        label = NOT_READY_PRINTER_STATES.get(printer_state, "unrecognised state")
+        raise RuntimeError(
+            f"Printer is not ready ({label}, printer-state={printer_state}). "
+            "Wait until it reports ready before starting a job."
+        )
 
 
 
