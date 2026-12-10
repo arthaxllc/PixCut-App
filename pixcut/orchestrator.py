@@ -158,6 +158,16 @@ def _describe_alerts(alerts) -> str:
     parts = []
     for code in sorted(codes):
         desc = PRINTER_ERROR_CODES.get(code)
+        if desc is None:
+            # The firmware uses these namespaces for media and mechanism jams.
+            # Keep the specific code in the message, while giving operators a
+            # useful next step when a newer firmware reports an unmapped code.
+            if 5400 <= code <= 5499:
+                desc = "Paper feed/media fault - check the paper path and reload the media."
+            elif 8100 <= code <= 8199:
+                desc = "Ribbon or print-media fault - check the ribbon and paper paths."
+            elif 8400 <= code <= 8499:
+                desc = "Cutter/media fault - check the cutter path for jammed media."
         if desc:
             parts.append(f"Error {code}: {desc}")
         else:
@@ -420,9 +430,9 @@ class PixcutClient:
     def _human_printer_state(self, code):
         mapping = {
             10: "Initializing",
-            20: "Idle",
-            30: "Sleep",
-            40: "Processing",
+            20: "Ready",
+            30: "Asleep",
+            40: "Busy",
             50: "Off",
             60: "Error",
         }

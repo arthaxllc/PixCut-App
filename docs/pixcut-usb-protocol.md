@@ -660,6 +660,8 @@ For combo jobs, `3028-3031` are particularly important because they establish th
 
 Normal operation commonly reports `::0`. Alerts commonly appear as strings such as `::8102`, but clients should tolerate integers, arrays, and multiple digit runs. Preserve the raw field in logs even when a friendly mapping is available.
 
+When firmware reports an unmapped code in the `54xx`, `81xx`, or `84xx` media/jam families, the host gives family-level recovery guidance and includes the original numeric code. Other unmapped values retain the generic unknown-code message.
+
 The current host classification treats these codes as **recoverable**: `5001, 5306, 5401, 5402, 5417, 5418, 5419, 5420, 5506, 8101, 8102, 8104, 8106`. For these conditions the printer can often resume after the user fixes the condition, so the host should surface an action-required state and continue polling. Other known alert codes are treated as terminal for the current job unless later testing proves otherwise.
 
 | Code | Host classification | Meaning / action |
