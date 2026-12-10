@@ -609,7 +609,11 @@ def _run_print_job(jpg_bytes: bytes, plt_bytes: bytes) -> None:
         if result.get("error"):
             from pixcut.orchestrator import _describe_alerts
             alerts = result.get("alerts")
-            desc = _describe_alerts(alerts) if alerts else result.get("error", "Unknown error")
+            desc = (
+                result.get("message")
+                or (_describe_alerts(alerts) if alerts else None)
+                or result.get("error", "Unknown error")
+            )
             with _print_lock:
                 _print_state.update({"status": "error", "message": desc, "error": result["error"]})
         else:

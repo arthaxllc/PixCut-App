@@ -203,7 +203,7 @@ Key options:
 - `--perf-dash MM` perf-cut dash length in mm (default 8.0).
 - `--perf-gap MM` gap between dashes in mm (default 0.05).
 - `--job-type` optional; defaults to 0 for print, 600 for combo/cut.
-- `--chunk-delay-ms` (default 120) pacing between data chunks.
+- `--chunk-delay-ms` (default 250) pause after each ACKed data chunk. Native captures pace at ~120 ms, but transfers at that pace have failed with transfer-status 3 on some printers; lower it only if your printer is reliable at the faster pace.
 - `--extlen` (default 4075) chunk size.
 - `--ack-timeout` per-chunk ACK wait (seconds).
 - `--heartbeat-interval` (default 5s) background get-prop pings.

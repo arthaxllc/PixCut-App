@@ -123,6 +123,7 @@ Typical chunk sizes:
 - `EXTLEN=4075` (most common; yields a 4096-byte packet including header + ASCII)
 - Final chunk shrinks to remaining bytes
 - Native pacing is ~100–130 ms between chunks; matching this avoids timeouts.
+- Field report (DHP700, fw 1.0.34_0073, issue #2): a ~757 KB JPEG sent at 120 ms pacing failed with `transfer-status=3` and garbled output even though every chunk was ACKed; the printer then stayed in `printer-state="40"` and rejected later jobs until power-cycled. The reporter saw no failures over weeks of daily use at 250 ms pacing with JPEGs kept at or under ~500 KB (~470 KB always worked). PixCut-App defaults to 250 ms after each ACK and steps generated print JPEG quality down (not below 70) toward a ~500 KB budget. Whether pacing or size was the decisive factor is not yet isolated.
 
 Reconstruction:
 
@@ -336,7 +337,7 @@ Observed fields (partial):
 | `job-type` | Job type code (meaning TBD) |
 | `document-format` | Document format code as reported in job-info (meaning TBD) |
 | `file-size` | Declared file size |
-| `transfer-status` | Transfer state (0=ok; 3=error/timeout observed) |
+| `transfer-status` | Transfer state (0=ok; 3=error/timeout observed — field reports show the printer can then stay busy (`40`) until power-cycled) |
 | `transfer-size` | Device-reported transferred bytes |
 
 Observed lifecycle codes (confirmed):
