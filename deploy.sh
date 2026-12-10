@@ -4,6 +4,7 @@
 # Usage:
 #   ./deploy.sh                         # uses defaults below
 #   PI_HOST=mypi.local ./deploy.sh
+#   PI_BIND=0.0.0.0 ./deploy.sh         # also serve the kiosk to the LAN (no auth)
 #
 # Requires: rsync, ssh, sshpass (optional — brew install sshpass for non-interactive use)
 # The Pi user must have sudo access.
@@ -16,7 +17,20 @@ set -euo pipefail
 PI_HOST="${PI_HOST:-raspberrypi.local}"
 PI_USER="${PI_USER:-pi}"
 PI_PASS="${PI_PASS:-}"
+# Bind address for the kiosk server. 127.0.0.1 (default) serves only the
+# Chromium kiosk on the Pi itself; 0.0.0.0 exposes the unauthenticated UI to the LAN.
+PI_BIND="${PI_BIND:-127.0.0.1}"
 REMOTE_DIR="/home/${PI_USER}/pixcut-app"
+
+# These values are written into the systemd unit, so keep them to plain names/addresses.
+if [[ ! "${PI_USER}" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+    echo "Error: PI_USER '${PI_USER}' is not a valid Linux user name."
+    exit 1
+fi
+if [[ ! "${PI_BIND}" =~ ^[0-9A-Fa-f.:]+$ ]]; then
+    echo "Error: PI_BIND must be an IP address (e.g. 127.0.0.1 or 0.0.0.0)."
+    exit 1
+fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---------------------------------------------------------------------------
@@ -72,16 +86,23 @@ echo "           Only enable autostart on a dedicated touchscreen display."
 echo ""
 read -r -p "Auto-launch Chromium at desktop login? [y/N] " AUTOSTART_CHOICE
 echo ""
+# Send a non-empty y/n: ssh joins arguments into one string, so an empty answer
+# would be dropped and shift the remote script's positional arguments.
+case "${AUTOSTART_CHOICE,,}" in
+    y|yes) AUTOSTART_CHOICE=y ;;
+    *)     AUTOSTART_CHOICE=n ;;
+esac
 
 # ---------------------------------------------------------------------------
 # Step 2: Remote setup
 # ---------------------------------------------------------------------------
 echo "--- Running remote setup ---"
 
-$SSH "${PI_USER}@${PI_HOST}" bash -s -- "${PI_USER}" "${AUTOSTART_CHOICE}" <<'REMOTE'
+$SSH "${PI_USER}@${PI_HOST}" bash -s -- "${PI_USER}" "${AUTOSTART_CHOICE}" "${PI_BIND}" <<'REMOTE'
 set -euo pipefail
 PI_USER="$1"
 AUTOSTART_CHOICE="$2"
+PI_BIND="$3"
 REMOTE_DIR="/home/${PI_USER}/pixcut-app"
 cd "${REMOTE_DIR}"
 
@@ -104,8 +125,12 @@ fi
 .venv/bin/pip install --upgrade pip -q
 .venv/bin/pip install -r requirements.txt -r requirements-server.txt
 
-echo "  [5/7] Installing systemd service..."
-sudo cp "${REMOTE_DIR}/deploy/pixcut-kiosk.service" /etc/systemd/system/pixcut-kiosk.service
+echo "  [5/7] Installing systemd service (user ${PI_USER}, bind ${PI_BIND})..."
+sed -e "s|@PI_USER@|${PI_USER}|g" \
+    -e "s|@REMOTE_DIR@|${REMOTE_DIR}|g" \
+    -e "s|@BIND_HOST@|${PI_BIND}|g" \
+    "${REMOTE_DIR}/deploy/pixcut-kiosk.service" \
+    | sudo tee /etc/systemd/system/pixcut-kiosk.service > /dev/null
 sudo systemctl daemon-reload
 sudo systemctl enable pixcut-kiosk
 
@@ -151,8 +176,16 @@ REMOTE
 echo ""
 echo "==> Deploy complete!"
 echo ""
-echo "    Kiosk URL:  http://${PI_HOST}:8000"
-echo "    API check:  curl http://${PI_HOST}:8000/api/stickers"
+if [[ "${PI_BIND}" == 127.* || "${PI_BIND}" == "::1" ]]; then
+    echo "    Kiosk URL:  http://localhost:8000 (on the Pi only; server binds ${PI_BIND})"
+    echo "    Remote:     ssh -L 8000:localhost:8000 ${PI_USER}@${PI_HOST}"
+    echo "                then open http://localhost:8000 on this machine"
+    echo "    LAN access: re-run with PI_BIND=0.0.0.0 (no authentication)"
+    echo "    API check:  ssh ${PI_USER}@${PI_HOST} 'curl -s http://localhost:8000/api/stickers'"
+else
+    echo "    Kiosk URL:  http://${PI_HOST}:8000"
+    echo "    API check:  curl http://${PI_HOST}:8000/api/stickers"
+fi
 echo "    Logs:       ssh ${PI_USER}@${PI_HOST} 'journalctl -u pixcut-kiosk -f'"
 echo ""
 if [[ "${AUTOSTART_CHOICE,,}" == "y" || "${AUTOSTART_CHOICE,,}" == "yes" ]]; then
