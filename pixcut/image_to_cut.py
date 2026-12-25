@@ -170,11 +170,19 @@ def _check_deps() -> None:
 # Image loading: always produce RGBA with meaningful alpha
 # ---------------------------------------------------------------------------
 
+def _has_alpha_or_transparency(img: "PIL.Image.Image") -> bool:
+    if img.mode in ("RGBA", "LA", "PA", "RGBa", "La"):
+        return True
+    if getattr(img, "has_transparency_data", False):
+        return True
+    return "transparency" in getattr(img, "info", {})
+
+
 def _load_rgba(path: Path, bg_white: bool) -> "PIL.Image.Image":
     """
-    Load an image as RGBA.  For images without alpha (JPEG, palette) or when
-    bg_white=True, synthesise an alpha channel by treating near-white pixels as
-    background (transparent).
+    Load an image as RGBA.  For images without alpha (JPEG, opaque palette) or
+    when bg_white=True, synthesise an alpha channel by treating near-white
+    pixels as background (transparent).
 
     Always autocrop transparent margins so the layout engine packs against the
     true content boundary rather than the full image canvas.
@@ -182,18 +190,44 @@ def _load_rgba(path: Path, bg_white: bool) -> "PIL.Image.Image":
     from PIL import Image
     import numpy as np
 
-    img = Image.open(path)
+    with Image.open(path) as src:
+        has_alpha = _has_alpha_or_transparency(src)
+        rgba = src.convert("RGBA")
 
-    if img.mode == "RGBA" and not bg_white:
-        return _autocrop_alpha(img)
+    if has_alpha and not bg_white:
+        return _autocrop_alpha(rgba)
 
-    rgb = img.convert("RGB")
-    arr = np.array(rgb, dtype=np.int32)
+    # Composite over white first so any already-transparent pixels (e.g.
+    # (0, 0, 0, 0) borders in RGBA PNGs with --bg-white) stay transparent
+    # rather than turning opaque black on RGB conversion.
+    white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+    composited = Image.alpha_composite(white_bg, rgba).convert("RGB")
+    arr = np.array(composited, dtype=np.int32)
     near_white = (arr[:, :, 0] > 240) & (arr[:, :, 1] > 240) & (arr[:, :, 2] > 240)
-    rgba = rgb.convert("RGBA")
+    out = composited.convert("RGBA")
     alpha = Image.fromarray(((~near_white).astype("uint8")) * 255, mode="L")
-    rgba.putalpha(alpha)
-    return _autocrop_alpha(rgba)
+    out.putalpha(alpha)
+    return _autocrop_alpha(out)
+
+
+def _threshold_print_alpha(
+    img: "PIL.Image.Image",
+    threshold: int = 128,
+) -> "PIL.Image.Image":
+    """
+    Harden an RGBA image's alpha channel to 0 or 255 before compositing.
+
+    Applying this directly to straight-alpha sticker images (rather than after
+    pasting onto a (0, 0, 0, 0) canvas) prevents Pillow's paste mask from
+    premultiplying edge RGB toward black and squaring the alpha channel.
+    """
+    rgba = img.convert("RGBA")
+    hard_alpha = rgba.getchannel("A").point(
+        lambda value: 255 if value >= threshold else 0
+    )
+    out = rgba.copy()
+    out.putalpha(hard_alpha)
+    return out
 
 
 def _autocrop_alpha(img: "PIL.Image.Image") -> "PIL.Image.Image":
@@ -598,6 +632,9 @@ def process_images(
     from PIL import Image
     import numpy as np
 
+    if dpi <= 0:
+        raise ValueError(f"dpi must be positive (got {dpi})")
+
     canvas_w_px = int(CANVAS_W_IN * dpi)
     canvas_h_px = int(CANVAS_H_IN * dpi)
     margin_px = (margin_mm / MM_PER_INCH) * dpi
@@ -608,6 +645,8 @@ def process_images(
     # Max image dimensions: canvas minus padding, margin halo, and extra left margin
     max_item_w = canvas_w_px - 2 * padding_px - 2 * margin_offset - left_margin_px
     max_item_h = canvas_h_px - 2 * padding_px - 2 * margin_offset
+    if max_item_w < 1 or max_item_h < 1:
+        raise ValueError("Margins and padding exceed the printable canvas dimensions.")
 
     # Load and prepare all images
     items: List[_Item] = []
@@ -697,8 +736,8 @@ def process_images(
             # The actual image is inset by margin_offset so the cutline halo has room.
             img_x = cx + item.margin_offset
             img_y = cy + item.margin_offset
-            alpha = item.img.split()[3]
-            canvas.paste(item.img, (img_x, img_y), alpha)
+            hard_img = _threshold_print_alpha(item.img)
+            canvas.paste(hard_img, (img_x, img_y), hard_img.getchannel("A"))
 
             # Contours are in image-local coords (may be negative by up to margin_offset).
             # Translate to canvas coords relative to the image's placed position.
@@ -813,11 +852,11 @@ class LayoutCanvas:
         perf_gap_mm: float = 0.05,
         bg_image_path: Optional[Path] = None,
     ):
-        self._dpi = dpi
-        self._margin_mm = margin_mm
-        self._padding_mm = padding_mm
-        self._left_margin_mm = left_margin_mm
-        self._kp = kp
+        self._dpi = max(1, int(dpi))
+        self._margin_mm = float(margin_mm)
+        self._padding_mm = float(padding_mm)
+        self._left_margin_mm = float(left_margin_mm)
+        self._kp = max(1, int(kp))
         self._simplify = simplify
         self._straight_dist_eps = straight_dist_eps
         self._bg_white = bg_white
@@ -864,6 +903,8 @@ class LayoutCanvas:
         left_margin_px = int((self._left_margin_mm / MM_PER_INCH) * self._dpi)
         max_item_w = canvas_w_px - 2 * padding_px - 2 * margin_offset - left_margin_px
         max_item_h = canvas_h_px - 2 * padding_px - 2 * margin_offset
+        if max_item_w < 1 or max_item_h < 1:
+            return None
 
         try:
             img = _load_rgba(path, bg_white=self._bg_white)
@@ -943,8 +984,8 @@ class LayoutCanvas:
             item = sorted_items[item_local_idx]
             img_x = cx + item.margin_offset
             img_y = cy + item.margin_offset
-            alpha = item.img.split()[3]
-            canvas_img.paste(item.img, (img_x, img_y), alpha)
+            hard_img = _threshold_print_alpha(item.img)
+            canvas_img.paste(hard_img, (img_x, img_y), hard_img.getchannel("A"))
             canvas_kiss = [
                 [(px + img_x, py + img_y) for px, py in c]
                 for c in item.contours
@@ -995,7 +1036,7 @@ class LayoutCanvas:
 
     def _status(self) -> dict:
         total_requested = sum(c for _, c, _ in self._selections)
-        total_placed = total_requested - self._overflow_count
+        total_placed = len(self._result.placed) if self._result is not None else 0
         return {
             "selections": [
                 {"name": self._names.get(str(p.resolve()), p.name), "count": c, "scale": round(s, 3)}
@@ -1021,7 +1062,7 @@ class LayoutCanvas:
     @property
     def is_empty(self) -> bool:
         with self._lock:
-            return len(self._selections) == 0
+            return self._result is None or len(self._result.placed) == 0
 
     def status(self) -> dict:
         with self._lock:
@@ -1029,6 +1070,9 @@ class LayoutCanvas:
 
     def add(self, path: Path, count: int = 1, scale: float = 1.0, name: str = "") -> dict:
         """Add *count* copies of *path* at *scale*.  If already selected, increments count."""
+        if count <= 0:
+            raise ValueError("count must be >= 1")
+        scale = max(0.1, float(scale))
         _check_deps()
         with self._lock:
             key = str(path.resolve())
@@ -1176,11 +1220,7 @@ class LayoutCanvas:
         # Keep the print raster edge aligned with the cut path: discard soft
         # alpha before compositing so partially transparent pixels cannot tint
         # the printed edge.
-        print_canvas = canvas.copy()
-        print_alpha = print_canvas.getchannel("A").point(
-            lambda value: 255 if value >= 128 else 0
-        )
-        print_canvas.putalpha(print_alpha)
+        print_canvas = _threshold_print_alpha(canvas)
         result = _PIL_Image.alpha_composite(bg, print_canvas).convert("RGB")
         if printer_pad:
             result = add_printer_margins(result)

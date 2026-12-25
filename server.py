@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import plistlib
 import subprocess
 import sys
@@ -23,7 +24,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 try:
     import colorama
@@ -40,12 +41,14 @@ from pydantic import BaseModel
 
 log = logging.getLogger("pixcut.server")
 
+APP_ROOT = Path(__file__).resolve().parent
+
 # ---------------------------------------------------------------------------
 # App-level config (populated by main() from argparse)
 # ---------------------------------------------------------------------------
 _cfg: Dict = {
-    "stickers_dir": Path("stickers"),
-    "backgrounds_dir": Path("backgrounds"),
+    "stickers_dir": APP_ROOT / "stickers",
+    "backgrounds_dir": APP_ROOT / "backgrounds",
     "dpi": 300,
     "margin_mm": 1.0,
     "padding_mm": 2.0,
@@ -401,6 +404,10 @@ async def canvas_preview(download: bool = False):
 @app.post("/api/canvas/add")
 async def canvas_add(req: CanvasAddRequest):
     import asyncio
+    if req.count < 1:
+        raise HTTPException(400, "count must be at least 1")
+    if req.scale < 0.1 or req.scale > 4.0:
+        raise HTTPException(400, "scale must be between 0.1 and 4.0")
     path = _resolve_sticker_path(req.name)
     if path is None or not path.is_file() or path.suffix.lower() != ".png" or not _is_png(path):
         raise HTTPException(404, f"Sticker not found: {req.name}")
@@ -425,7 +432,9 @@ async def canvas_remove(req: CanvasRemoveRequest):
 async def canvas_set_count(req: CanvasSetCountRequest):
     import asyncio
     path = _resolve_sticker_path(req.name)
-    if (path is None or not path.exists()) and req.count > 0:
+    if path is None:
+        raise HTTPException(404, f"Sticker not found: {req.name}")
+    if req.count > 0 and (not path.is_file() or path.suffix.lower() != ".png" or not _is_png(path)):
         raise HTTPException(404, f"Sticker not found: {req.name}")
     try:
         state = await asyncio.to_thread(_get_canvas().set_count, path, req.count)
@@ -515,8 +524,9 @@ async def update_settings(req: SettingsRequest):
             _cfg["bg_image"] = None
             state = await asyncio.to_thread(canvas.set_bg_image, None)
         else:
-            bg_path = (_cfg["backgrounds_dir"] / req.bg_image).resolve()
-            if not bg_path.is_relative_to(_cfg["backgrounds_dir"]) or not bg_path.is_file():
+            bg_root = _cfg["backgrounds_dir"].resolve()
+            bg_path = (bg_root / req.bg_image).resolve()
+            if bg_path.parent != bg_root or not bg_path.is_file() or bg_path.suffix.lower() not in (".png", ".jpg", ".jpeg"):
                 raise HTTPException(404, f"Background not found: {req.bg_image}")
             _cfg["bg_image"] = bg_path
             state = await asyncio.to_thread(canvas.set_bg_image, bg_path)
@@ -533,25 +543,35 @@ async def print_start():
     import asyncio
     global _print_thread
 
+    canvas = _get_canvas()
     with _print_lock:
         if _print_state["status"] == "printing":
             raise HTTPException(409, "A print job is already in progress")
-        if _get_canvas().is_empty:
+        if canvas.is_empty:
             raise HTTPException(400, "Canvas is empty — add stickers before printing")
-
-    # Finalize canvas (blocking image work) before starting the USB thread.
-    try:
-        jpg_bytes, plt_bytes, _ = await asyncio.to_thread(_get_canvas().finalize)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-
-    with _print_lock:
+        # Claim printing status immediately so rapid double-taps cannot spawn
+        # two concurrent USB sessions while finalize() runs on a worker thread.
         _print_state.update({
             "status": "printing",
-            "message": "Connecting to printer…",
+            "message": "Preparing layout…",
             "error": None,
             "job_id": None,
         })
+
+    # Finalize canvas (blocking image work) before starting the USB thread.
+    try:
+        jpg_bytes, plt_bytes, _ = await asyncio.to_thread(canvas.finalize)
+    except ValueError as exc:
+        with _print_lock:
+            _print_state.update({"status": "idle", "message": "", "error": None, "job_id": None})
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        with _print_lock:
+            _print_state.update({"status": "idle", "message": "", "error": None, "job_id": None})
+        raise HTTPException(500, str(exc))
+
+    with _print_lock:
+        _print_state["message"] = "Connecting to printer…"
         _print_thread = threading.Thread(
             target=_run_print_job,
             args=(jpg_bytes, plt_bytes),
@@ -581,6 +601,8 @@ def _run_print_job(jpg_bytes: bytes, plt_bytes: bytes) -> None:
         if _cfg["auto_detect"]:
             cfg = discover_pixcut(vid_hint=_cfg.get("vid"), pid_hint=_cfg.get("pid"))
         else:
+            if _cfg.get("vid") is None or _cfg.get("pid") is None:
+                raise RuntimeError("Manual USB mode requires both --vid and --pid.")
             cfg = USBConfig(
                 vid=_cfg["vid"], pid=_cfg["pid"],
                 interface=2, out_ep=0x06, in_ep=0x86,
@@ -660,14 +682,14 @@ async def print_reset():
 # ---------------------------------------------------------------------------
 # Static file mounts (order matters: specific mounts before catch-all)
 # ---------------------------------------------------------------------------
-app.mount("/stickers", StaticFiles(directory="stickers"), name="stickers")
-app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/stickers", StaticFiles(directory=str(_cfg["stickers_dir"]), check_dir=False), name="stickers")
+app.mount("/static", StaticFiles(directory=str(APP_ROOT / "static"), check_dir=False), name="static")
 
 
 @app.get("/")
 async def index():
     return FileResponse(
-        "static/index.html",
+        str(APP_ROOT / "static" / "index.html"),
         headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
     )
 
@@ -697,13 +719,39 @@ _CONFIG_BOOLS = {
 }
 
 
+_NULLABLE_CONFIG_SCALARS = {"vid", "pid"}
+
+
+def _parse_usb_id(value: Optional[Union[str, int]], label: str) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid {label} value: {value!r}")
+    if isinstance(value, int):
+        if value < 0 or value > 0xFFFF:
+            raise ValueError(f"{label} out of 16-bit USB ID range: {value!r}")
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        parsed = int(text, 16)
+        if parsed < 0 or parsed > 0xFFFF:
+            raise ValueError(f"{label} out of 16-bit USB ID range: {value!r}")
+        return parsed
+    raise ValueError(f"Invalid {label} value: {value!r}")
+
+
 def _load_config(path: Path) -> dict:
     import json
     if not path.exists():
         return {}
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            log.warning("Config file %s does not contain a JSON object; ignoring", path)
+            return {}
         log.info("Loaded config from %s", path)
         return data
     except Exception as exc:
@@ -713,13 +761,18 @@ def _load_config(path: Path) -> dict:
 
 def _apply_config_defaults(parser: argparse.ArgumentParser, file_cfg: dict) -> None:
     """Push config-file values into parser defaults so CLI args still win."""
+    if not isinstance(file_cfg, dict):
+        return
     defaults: dict = {}
     for cfg_key, dest in _CONFIG_SCALARS.items():
         if cfg_key in file_cfg:
-            defaults[dest] = file_cfg[cfg_key]
+            val = file_cfg[cfg_key]
+            if val is None and cfg_key not in _NULLABLE_CONFIG_SCALARS:
+                continue
+            defaults[dest] = val
     for cfg_key, flag_dest in _CONFIG_BOOLS.items():
-        if cfg_key in file_cfg:
-            defaults[flag_dest] = not file_cfg[cfg_key]
+        if cfg_key in file_cfg and file_cfg[cfg_key] is not None:
+            defaults[flag_dest] = not bool(file_cfg[cfg_key])
     if defaults:
         parser.set_defaults(**defaults)
 
@@ -735,8 +788,10 @@ def _save_config(canvas) -> None:
     existing: dict = {}
     if path.exists():
         try:
-            with open(path) as f:
-                existing = json.load(f)
+            with open(path, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                existing = loaded
         except Exception:
             pass
     bg = canvas._bg_image_path
@@ -751,11 +806,23 @@ def _save_config(canvas) -> None:
         "perf_gap_mm":    canvas._perf_gap_mm,
         "bg_image":       bg.name if isinstance(bg, Path) else None,
     })
+    tmp_path: Optional[Path] = None
     try:
-        with open(path, "w") as f:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=str(path.parent), suffix=".tmp", delete=False
+        ) as f:
             json.dump(existing, f, indent=2)
+            f.write("\n")
+            tmp_path = Path(f.name)
+        os.replace(tmp_path, path)
         log.info("Config saved to %s", path)
     except Exception as exc:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
         log.warning("Could not save config to %s: %s", path, exc)
 
 
@@ -790,6 +857,16 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    if args.dpi <= 0:
+        parser.error("--dpi must be positive")
+    try:
+        vid = _parse_usb_id(args.vid, "--vid")
+        pid = _parse_usb_id(args.pid, "--pid")
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.no_auto_detect and (vid is None or pid is None):
+        parser.error("--no-auto-detect requires both --vid and --pid")
+
     _cfg["config_path"] = config_path
     _cfg["stickers_dir"] = Path(args.stickers)
     _cfg["dpi"] = args.dpi
@@ -799,18 +876,18 @@ def main() -> None:
     _cfg["left_margin_mm"] = args.left_margin
     _cfg["usb"] = not args.no_usb
     _cfg["auto_detect"] = not args.no_auto_detect
-    _cfg["vid"] = int(args.vid, 16) if args.vid else None
-    _cfg["pid"] = int(args.pid, 16) if args.pid else None
+    _cfg["vid"] = vid
+    _cfg["pid"] = pid
     _cfg["backgrounds_dir"] = Path(args.backgrounds).resolve()
     _cfg["backgrounds_dir"].mkdir(parents=True, exist_ok=True)
 
     # Load admin-only settings (no CLI equivalent) from config file.
     for key in ("perf_cut", "perf_kp", "perf_dash_mm", "perf_gap_mm"):
-        if key in file_cfg:
+        if key in file_cfg and file_cfg[key] is not None:
             _cfg[key] = file_cfg[key]
     if file_cfg.get("bg_image"):
-        bg_candidate = _cfg["backgrounds_dir"] / file_cfg["bg_image"]
-        if bg_candidate.is_file():
+        bg_candidate = (_cfg["backgrounds_dir"] / str(file_cfg["bg_image"])).resolve()
+        if bg_candidate.parent == _cfg["backgrounds_dir"] and bg_candidate.is_file():
             _cfg["bg_image"] = bg_candidate
 
     app.mount("/backgrounds", StaticFiles(directory=str(_cfg["backgrounds_dir"])), name="backgrounds")
