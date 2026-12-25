@@ -82,12 +82,14 @@ def chunk_payload(
     """
     Yield framed cmd data packets.
     """
-    if chunk_extlen <= 4:
-        raise ValueError(f"chunk_extlen must be > 4 (got {chunk_extlen})")
-    if job_id is None or isinstance(job_id, bool) or int(job_id) < 0:
-        raise ValueError(f"job_id must be a non-negative integer (got {job_id!r})")
+    if isinstance(chunk_extlen, bool) or not isinstance(chunk_extlen, int) or chunk_extlen <= 4:
+        raise ValueError(f"chunk_extlen must be an integer > 4 (got {chunk_extlen!r})")
+    if isinstance(job_id, bool) or not isinstance(job_id, int) or not (0 <= job_id <= 0xFFFFFFFF):
+        raise ValueError(
+            f"job_id must be a non-bool integer in [0, 0xFFFFFFFF] (got {job_id!r})"
+        )
     max_body = chunk_extlen - 4
-    header = struct.pack("<I", int(job_id))
+    header = struct.pack("<I", job_id)
     offset = 0
     while offset < len(payload):
         body_size = max_body 

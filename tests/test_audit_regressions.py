@@ -236,15 +236,22 @@ class FramingAndDataAckTests(unittest.TestCase):
         self.assertEqual(end, len(buf))
 
     def test_chunk_payload_rejects_non_advancing_extlen_and_bad_job_id(self):
-        for bad_extlen in (4, 0, -5):
+        for bad_extlen in (4, 0, -5, True, 8.5):
             with self.subTest(extlen=bad_extlen):
                 with self.assertRaises(ValueError):
-                    list(chunk_payload(b"abc", chunk_extlen=bad_extlen, job_id=1))
+                    list(chunk_payload(b"abc", chunk_extlen=bad_extlen, job_id=1))  # type: ignore[arg-type]
 
-        for bad_job_id in (None, -1, True):
+        for bad_job_id in (None, -1, -2**32, True, False, 0.0, 1.5, "7", 0xFFFFFFFF + 1, 1 << 64):
             with self.subTest(job_id=bad_job_id):
                 with self.assertRaises(ValueError):
                     list(chunk_payload(b"abc", chunk_extlen=16, job_id=bad_job_id))  # type: ignore[arg-type]
+
+    def test_chunk_payload_accepts_uint32_boundary_job_ids(self):
+        pkt_zero = list(chunk_payload(b"abc", chunk_extlen=16, job_id=0))
+        self.assertEqual(pkt_zero, [b"cmd data EXTLEN=7\n\x00\x00\x00\x00abc"])
+
+        pkt_max = list(chunk_payload(b"abc", chunk_extlen=16, job_id=0xFFFFFFFF))
+        self.assertEqual(pkt_max, [b"cmd data EXTLEN=7\n\xff\xff\xff\xffabc"])
 
     def test_ack_preceding_interleaved_json_is_not_discarded(self):
         combined = (
