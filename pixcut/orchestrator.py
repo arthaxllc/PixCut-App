@@ -123,6 +123,19 @@ RECOVERABLE_ERROR_CODES = {
 import re as _re
 
 
+def _is_usb_timeout(exc: BaseException) -> bool:
+    """Return True for Python TimeoutError and pyusb bulk-transfer timeouts."""
+    if isinstance(exc, TimeoutError):
+        return True
+    try:
+        import usb.core
+        if isinstance(exc, usb.core.USBTimeoutError):
+            return True
+    except Exception:
+        pass
+    return isinstance(exc, OSError) and getattr(exc, "errno", None) in (60, 110)
+
+
 def _extract_alert_codes(alerts) -> set:
     """
     Parse printer-state-alerts into a set of integer error codes.
@@ -130,9 +143,11 @@ def _extract_alert_codes(alerts) -> set:
     """
     if alerts is None:
         return set()
-    candidates = alerts if isinstance(alerts, list) else [alerts]
+    candidates = list(alerts) if isinstance(alerts, (list, tuple, set)) else [alerts]
     codes = set()
     for val in candidates:
+        if isinstance(val, bool):
+            continue
         # Try direct integer conversion first.
         try:
             n = int(val)
@@ -149,6 +164,22 @@ def _extract_alert_codes(alerts) -> set:
     return codes
 
 
+def _describe_alert_code(code: int) -> Optional[str]:
+    """Return friendly guidance for a single numeric alert code, or None if unknown."""
+    desc = PRINTER_ERROR_CODES.get(code)
+    if desc is None:
+        # The firmware uses these namespaces for media and mechanism jams.
+        # Keep the specific code in the message, while giving operators a
+        # useful next step when a newer firmware reports an unmapped code.
+        if 5400 <= code <= 5499:
+            desc = "Paper feed/media fault - check the paper path and reload the media."
+        elif 8100 <= code <= 8199:
+            desc = "Ribbon or print-media fault - check the ribbon and paper paths."
+        elif 8400 <= code <= 8499:
+            desc = "Cutter/media fault - check the cutter path for jammed media."
+    return desc
+
+
 def _describe_alerts(alerts) -> str:
     """
     Return a human-readable description for printer-state-alerts value(s).
@@ -157,17 +188,7 @@ def _describe_alerts(alerts) -> str:
     codes = _extract_alert_codes(alerts)
     parts = []
     for code in sorted(codes):
-        desc = PRINTER_ERROR_CODES.get(code)
-        if desc is None:
-            # The firmware uses these namespaces for media and mechanism jams.
-            # Keep the specific code in the message, while giving operators a
-            # useful next step when a newer firmware reports an unmapped code.
-            if 5400 <= code <= 5499:
-                desc = "Paper feed/media fault - check the paper path and reload the media."
-            elif 8100 <= code <= 8199:
-                desc = "Ribbon or print-media fault - check the ribbon and paper paths."
-            elif 8400 <= code <= 8499:
-                desc = "Cutter/media fault - check the cutter path for jammed media."
+        desc = _describe_alert_code(code)
         if desc:
             parts.append(f"Error {code}: {desc}")
         else:
@@ -475,6 +496,7 @@ class PixcutClient:
             3030: "Cutting",
             3031: "Cut Eject",
             4002: "Normal",
+            5000: "Mechanism Fault",
             5002: "Not Real Off",
             6000: "Error",
         }
@@ -509,9 +531,22 @@ class PixcutClient:
                 return None
 
             buf = bytearray()
-            start = time.time()
+            deadline = time.time() + 10.0
+            default_ms = getattr(getattr(self.transport, "cfg", None), "timeout_ms", 5000) or 5000
             while True:
-                chunk = self.transport.read(4096)
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise TimeoutError("timed out waiting for JSON response")
+                read_timeout_ms = max(100, min(int(default_ms), int(remaining * 1000)))
+                try:
+                    chunk = self.transport.read(4096, timeout_ms=read_timeout_ms)
+                except TypeError:
+                    chunk = self.transport.read(4096)
+                except Exception as exc:
+                    if _is_usb_timeout(exc):
+                        chunk = b""
+                    else:
+                        raise
                 if chunk:
                     if self.verbose and not quiet:
                         log.info("JSON IN  ep=0x%02x len=%d", self.transport.cfg.in_ep, len(chunk))
@@ -530,7 +565,7 @@ class PixcutClient:
                             return resp_obj
                         if resp_obj.get("id") == self.ids.get("last_req_id"):
                             return resp_obj
-                if time.time() - start > 10:
+                if time.time() >= deadline:
                     raise TimeoutError("timed out waiting for JSON response")
 
     def _send_data_chunks(
@@ -570,6 +605,8 @@ class PixcutClient:
                     raise TransferError(f"write failed on {label_prefix} chunk {idx}: {e}") from e
                 # Read ack (device sometimes responds without newline; scan for OK token)
                 ack_buf = bytearray()
+                ack_probe = b""
+                ack_seen = False
                 deadline = time.time() + ack_timeout
                 while time.time() < deadline:
                     # Use remaining time for timeout to avoid generating cancellation errors in USB capture
@@ -582,14 +619,22 @@ class PixcutClient:
                             timeout_ms=int(time_left * 1000),
                             endpoint=ep_in,
                         )
-                    except Exception:
-                        chunk_in = b""
+                    except Exception as exc:
+                        if _is_usb_timeout(exc):
+                            chunk_in = b""
+                        else:
+                            raise TransferError(
+                                f"read failed waiting for {label_prefix} chunk {idx} ACK: {exc}"
+                            ) from exc
                     if chunk_in:
                         ack_buf.extend(chunk_in)
                         
                         # Scan for interleaved JSON events (e.g. errors, heartbeats)
                         while True:
-                            parsed = parse_balanced_json(ack_buf, 0)
+                            json_start = ack_buf.find(b"{")
+                            if json_start < 0:
+                                break
+                            parsed = parse_balanced_json(ack_buf, json_start)
                             if not parsed:
                                 break
                             obj, end = parsed
@@ -600,10 +645,30 @@ class PixcutClient:
                                 raise TransferError(
                                     f"device reported an error during {label_prefix} chunk {idx}: {obj}"
                                 )
-                            # Remove the consumed JSON bytes from the buffer so we can find the ACK
-                            del ack_buf[:end]
+                            # Remove only the JSON frame (plus optional "cmd json" prefix),
+                            # preserving any chunk ACK bytes that preceded it.
+                            frame_start = json_start
+                            prefix_pos = ack_buf.rfind(b"cmd json", 0, json_start)
+                            if prefix_pos >= 0 and ack_buf[prefix_pos + 8 : json_start].strip(b" \r\n\t\x00") == b"":
+                                frame_start = prefix_pos
+                            del ack_buf[frame_start:end]
 
-                        if b"OK" in ack_buf or b"ER" in ack_buf:
+                        # Ignore bytes inside an unclosed JSON object so text like
+                        # "ERROR" or "TOKEN" in partial JSON cannot false-match ER/OK.
+                        unclosed_json = ack_buf.find(b"{")
+                        if unclosed_json >= 0:
+                            prefix_pos = ack_buf.rfind(b"cmd json", 0, unclosed_json)
+                            non_json_end = (
+                                prefix_pos
+                                if prefix_pos >= 0 and ack_buf[prefix_pos + 8 : unclosed_json].strip(b" \r\n\t\x00") == b""
+                                else unclosed_json
+                            )
+                            ack_probe = bytes(ack_buf[:non_json_end])
+                        else:
+                            ack_probe = bytes(ack_buf)
+
+                        if b"OK" in ack_probe or b"ER" in ack_probe:
+                            ack_seen = True
                             break
 
                     # Guard against buffer bloat if we can't parse (e.g. huge garbage)
@@ -611,13 +676,14 @@ class PixcutClient:
                         raise TransferError(f"buffer full waiting for chunk {idx} ACK: {ack_buf[:100]!r}...")
 
                 ack_bytes = bytes(ack_buf)
+                final_ack = ack_probe if ack_seen else b""
                 self.logger.log_bytes("in", f"{label_prefix}-ack-{idx:04d}", ack_bytes)
                 if not ack_bytes:
                     raise TransferError(f"no ack for {label_prefix} chunk {idx}")
-                elif b"ER" in ack_bytes:
-                    err_msg = ack_bytes.decode("utf-8", errors="replace").strip()
+                elif b"ER" in final_ack:
+                    err_msg = final_ack.decode("utf-8", errors="replace").strip()
                     raise TransferError(f"device returned error for {label_prefix} chunk {idx}: {err_msg}")
-                elif b"OK" not in ack_bytes:
+                elif b"OK" not in final_ack:
                     raise TransferError(f"unexpected ack for {label_prefix} chunk {idx}: {ack_bytes!r}")
                 else:
                     if self.verbose:
@@ -837,10 +903,20 @@ class PixcutClient:
 
     def confirm_job(self, job_id: int) -> dict:
         # The working USB print-only flow uses the underscore spelling.
-        return self._send_json(
+        resp = self._send_json(
             {"method": "confirm_job", "params": {"job-id": int(job_id)}},
             expect_response=True,
         ) or {}
+        if resp.get("method") == "event.rpt_err":
+            raise RuntimeError(f"printer reported an error confirming job {job_id}: {resp}")
+        error_code = _extract_error_code(resp)
+        if error_code:
+            desc = _describe_alert_code(error_code) or ""
+            msg = f"printer rejected confirm_job for job {job_id} (error-code={error_code})"
+            if desc:
+                msg += f": {desc}"
+            raise RuntimeError(msg)
+        return resp
 
     def poll_job(
         self,
@@ -898,7 +974,12 @@ class PixcutClient:
                 if code not in announced_codes:
                     announced_codes.add(code)
                     prefix = "ACTION REQUIRED" if code in RECOVERABLE_ERROR_CODES else "PRINTER ALERT"
-                    log.warning("%s - Error %s: %s", prefix, code, PRINTER_ERROR_CODES.get(code, "Unknown printer alert."))
+                    log.warning(
+                        "%s - Error %s: %s",
+                        prefix,
+                        code,
+                        _describe_alert_code(code) or "Unknown printer alert.",
+                    )
 
             if printer_state == "60":
                 desc = _describe_alerts(alerts) or _describe_error_sub_state(printer_sub_state)
@@ -922,6 +1003,7 @@ class PixcutClient:
                 if not self.verbose:
                     sys.stdout.write("\n")
                     sys.stdout.flush()
+                err_msg = desc or f"Printer entered an error state (sub-state={printer_sub_state}, alerts={alerts})."
                 log.error(
                     "Printer entered non-recoverable error state (state=60 sub=%s alerts=%s)%s",
                     printer_sub_state,
@@ -932,6 +1014,7 @@ class PixcutClient:
                     "last_info": info,
                     "last_props": props,
                     "error": "printer_error",
+                    "message": err_msg,
                     "alerts": alerts,
                 }
 
@@ -939,6 +1022,8 @@ class PixcutClient:
                 in_alert_state = False
                 announced_codes.clear()
                 log.info("Printer alert cleared; resuming job polling.")
+                if status_callback:
+                    status_callback("Printer resumed…")
 
             if printer_state == "40":
                 seen_busy = True
@@ -1002,6 +1087,7 @@ class PixcutClient:
                         "last_info": None,
                         "last_props": props,
                         "error": "unconfirmed_completion",
+                        "message": "Printer reported completion, but no physical cut phase was observed.",
                     }
                 time.sleep(poll_interval)
                 continue
@@ -1020,6 +1106,20 @@ class PixcutClient:
             cut_tuple = (info.get("cutting-progress"), info.get("cut-contours"))
 
             if state != last_state or transfer != last_transfer or cut_tuple != last_cut:
+                cut_pct = int((cut_prog / cut_total) * 100) if cut_total else 0
+                if status_callback and not in_alert_state:
+                    p_sub_label = self._human_printer_sub_state(printer_sub_state) if printer_sub_state else ""
+                    p_label = self._human_printer_state(printer_state) if printer_state is not None else ""
+                    j_label = self._human_job_state(job_state)
+                    phase = (
+                        p_sub_label
+                        if (p_sub_label and p_sub_label != str(printer_sub_state))
+                        else (p_label or j_label)
+                    )
+                    if cut_total:
+                        status_callback(f"{phase} ({cut_prog}/{cut_total} — {cut_pct}%)")
+                    elif phase:
+                        status_callback(f"{j_label}: {phase}" if j_label and phase != j_label else phase)
                 if self.verbose:
                     self.logger.log_text_block(
                         "job status",
@@ -1027,7 +1127,6 @@ class PixcutClient:
                         log,
                     )
                 else:
-                    cut_pct = int((cut_prog / cut_total) * 100) if cut_total else 0
                     readable = {
                         "job-state": self._human_job_state(job_state),
                         "job-sub": self._human_job_sub_state(job_sub_state),
@@ -1048,7 +1147,12 @@ class PixcutClient:
                 if not self.verbose:
                     sys.stdout.write("\n")
                     sys.stdout.flush()
-                return {"last_info": info, "last_props": props, "error": "cancelled"}
+                return {
+                    "last_info": info,
+                    "last_props": props,
+                    "error": "cancelled",
+                    "message": "Print job was cancelled.",
+                }
 
             if transfer_status == 3 and job_state != 1:
                 if not self.verbose:
@@ -1070,7 +1174,13 @@ class PixcutClient:
                 desc = _describe_alerts(alerts) or _describe_error_sub_state(job_sub_state)
                 if desc:
                     log.error("Job failed: %s", desc)
-                return {"last_info": info, "last_props": props, "error": "job_error", "alerts": alerts}
+                return {
+                    "last_info": info,
+                    "last_props": props,
+                    "error": "job_error",
+                    "message": desc or f"Printer aborted job (sub-state={job_sub_state}).",
+                    "alerts": alerts,
+                }
 
             if job_state == 9:
                 completion_reported = True
@@ -1092,15 +1202,17 @@ class PixcutClient:
                 if not self.verbose:
                     sys.stdout.write("\n")
                     sys.stdout.flush()
-                log.error("Printer returned to idle without confirming job completion.")
-                return {"last_info": info, "last_props": props, "error": "unconfirmed_completion"}
+                msg = "Printer returned to idle without confirming job completion."
+                log.error(msg)
+                return {"last_info": info, "last_props": props, "error": "unconfirmed_completion", "message": msg}
 
             if completion_reported and printer_state == "20" and completion_idle_polls >= 3 and not print_only and not cut_started:
                 if not self.verbose:
                     sys.stdout.write("\n")
                     sys.stdout.flush()
-                log.error("Printer reported completion but no physical cut phase was observed.")
-                return {"last_info": info, "last_props": props, "error": "unconfirmed_cut"}
+                msg = "Printer reported completion but no physical cut phase was observed."
+                log.error(msg)
+                return {"last_info": info, "last_props": props, "error": "unconfirmed_cut", "message": msg}
 
             if job_cfg.max_idle_polls and unconfirmed_idle_polls >= job_cfg.max_idle_polls:
                 raise TimeoutError(
@@ -1108,14 +1220,23 @@ class PixcutClient:
                 )
 
             if max_poll_s and (time.time() - start) > max_poll_s:
-                return {"last_info": info, "last_props": props, "error": "poll_timeout"}
+                return {
+                    "last_info": info,
+                    "last_props": props,
+                    "error": "poll_timeout",
+                    "message": f"Timed out waiting for job completion after {max_poll_s}s.",
+                }
 
             time.sleep(poll_interval)
 
         big_req = {"method": "get-prop", "params": ["big-data"]}
         if self.ids.get("big-data") is not None:
             big_req["id"] = self.ids["big-data"]
-        big_resp = self._send_json(big_req, expect_response=True)
+        try:
+            big_resp = self._send_json(big_req, expect_response=True)
+        except Exception as exc:
+            log.warning("post-completion big-data query failed: %s", exc)
+            big_resp = None
         return {"last_info": info, "last_props": props, "big_data": big_resp}
 
     def send_command(self, obj: dict) -> dict:
@@ -1271,9 +1392,9 @@ def run_job_session(
                 log.warning("Cancellation requested for job-id %s.", job_id)
             finally:
                 raise
-        except RuntimeError as e:
+        except (RuntimeError, TimeoutError, OSError) as e:
             log.error("job polling aborted: %s", e)
-            result = {"error": str(e)}
+            result = {"error": str(e), "message": str(e)}
         log.info("job completed: %s", result.get("last_info"))
         return {"job_id": job_id, **result}
     finally:

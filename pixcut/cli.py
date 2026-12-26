@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import sys
 import tempfile
 from pathlib import Path
 from typing import Optional
@@ -9,7 +10,7 @@ import json as jsonlib
 
 from .logging_utils import (
     SessionLogger, default_log_dir, ensure_logging,
-    CLR_RESET, CLR_GREEN, CLR_YELLOW, CLR_CYAN, CLR_BOLD,
+    CLR_RESET, CLR_GREEN, CLR_YELLOW, CLR_CYAN, CLR_RED, CLR_BOLD,
 )
 from .orchestrator import DEFAULT_CHUNK_DELAY_MS, JobConfig, PixcutClient, run_job_session
 from .transport import USBConfig, USBTransport, discover_pixcut, list_all_devices
@@ -154,59 +155,74 @@ def cmd_send(args: argparse.Namespace) -> None:
 
     job_cfg = _build_job_config(args)
 
-    transport = _resolve_transport(args)
-    plt_path: Optional[Path] = Path(args.plt) if args.plt else None
-    if args.svg:
-        svg_path = Path(args.svg)
-        plt_text = convert_svg_to_plt(
-            svg_path,
-            dpi=args.dpi,
-            units_per_inch=args.units_per_inch,
-            knife_pressure=args.kp,
-            translate_x=args.tx,
-            translate_y=args.ty,
-            perf_cut_color=args.perf_color,
-            perf_knife_pressure=args.perf_kp,
-            perf_dash_mm=args.perf_dash,
-            perf_gap_mm=args.perf_gap,
-        )
-        if log_dir is not None:
-            plt_path = log_dir / "converted.plt"
-        else:
-            with tempfile.NamedTemporaryFile(suffix=".plt", delete=False) as tmp:
-                plt_path = Path(tmp.name)
-        save_plt(plt_text, plt_path)
-        log.info("converted SVG %s -> PLT %s", svg_path, plt_path)
-
     if not args.jpg:
         raise ValueError("--jpg is required")
-    if args.mode == "combo" and not plt_path:
-        raise ValueError("combo mode requires --plt or --svg")
 
+    transport = _resolve_transport(args)
+    plt_path: Optional[Path] = Path(args.plt) if args.plt else None
+    temp_plt_path: Optional[Path] = None
     try:
-        result = run_job_session(
-            transport=transport,
-            logger=logger,
-            jpg_path=Path(args.jpg) if args.jpg else None,
-            plt_path=plt_path,
-            job_cfg=job_cfg,
-            request_ids={"combo": args.combo_id} if args.combo_id else None if args.id_strategy == "fixed" else None,
-            start_id=(args.combo_id if args.sequential_ids else None),
-            sequential_ids=args.sequential_ids,
-            id_strategy=args.id_strategy,
-            mode=args.mode,
-        )
-    except RuntimeError as e:
-        log.error("\033[31m%s\033[0m", e)
-        return
+        if args.svg:
+            svg_path = Path(args.svg)
+            plt_text = convert_svg_to_plt(
+                svg_path,
+                dpi=args.dpi,
+                units_per_inch=args.units_per_inch,
+                knife_pressure=args.kp,
+                translate_x=args.tx,
+                translate_y=args.ty,
+                perf_cut_color=args.perf_color,
+                perf_knife_pressure=args.perf_kp,
+                perf_dash_mm=args.perf_dash,
+                perf_gap_mm=args.perf_gap,
+            )
+            if log_dir is not None:
+                plt_path = log_dir / "converted.plt"
+            else:
+                with tempfile.NamedTemporaryFile(suffix=".plt", delete=False) as tmp:
+                    temp_plt_path = Path(tmp.name)
+                    plt_path = temp_plt_path
+            save_plt(plt_text, plt_path)
+            log.info("converted SVG %s -> PLT %s", svg_path, plt_path)
+
+        if args.mode == "combo" and not plt_path:
+            raise ValueError("combo mode requires --plt or --svg")
+
+        try:
+            result = run_job_session(
+                transport=transport,
+                logger=logger,
+                jpg_path=Path(args.jpg) if args.jpg else None,
+                plt_path=plt_path,
+                job_cfg=job_cfg,
+                request_ids={"combo": args.combo_id} if args.combo_id else None if args.id_strategy == "fixed" else None,
+                start_id=(args.combo_id if args.sequential_ids else None),
+                sequential_ids=args.sequential_ids,
+                id_strategy=args.id_strategy,
+                mode=args.mode,
+            )
+        except RuntimeError as e:
+            log.error("%s%s%s", CLR_RED, e, CLR_RESET)
+            sys.exit(1)
+    finally:
+        if temp_plt_path is not None:
+            try:
+                temp_plt_path.unlink()
+            except OSError:
+                pass
+
+    has_error = bool(result.get("error"))
     if args.verbose:
         logger.log_text_block("final result", json.dumps(result, indent=2), log)
+        if has_error:
+            print(f"{CLR_RED}failed.{CLR_RESET} logs at {logger.describe()}")
+            sys.exit(1)
         print(f"{CLR_GREEN}done.{CLR_RESET} logs at {logger.describe()}")
     else:
-        if result.get("error"):
-            log.error("\033[31mJob error: %s\033[0m", result.get("error"))
-            if result.get("message"):
-                log.error("\033[31m%s\033[0m", result["message"])
+        if has_error:
+            log.error("%sJob error: %s%s", CLR_RED, result.get("error"), CLR_RESET)
+            if result.get("message") and result.get("message") != result.get("error"):
+                log.error("%s%s%s", CLR_RED, result["message"], CLR_RESET)
             if result.get("detail"):
                 log.error("detail: %s", result["detail"])
             info = result.get("last_info")
@@ -221,6 +237,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                 log.error("props: %s", props)
             if big:
                 log.error("big-data: %s", big)
+            sys.exit(1)
         else:
             log.info("Job complete! Exiting...")
 
@@ -392,12 +409,9 @@ def cmd_layout(args: argparse.Namespace) -> None:
             perf_dash_mm=args.perf_dash,
             perf_gap_mm=args.perf_gap,
         )
-    except ImportError as e:
+    except (ImportError, ValueError) as e:
         log.error("%s", e)
-        return
-    except ValueError as e:
-        log.error("%s", e)
-        return
+        sys.exit(1)
 
     multi = len(results) > 1
     for result in results:
@@ -436,10 +450,11 @@ def cmd_layout(args: argparse.Namespace) -> None:
 
     if multi:
         log.info("Created %d sheet(s) total.", len(results))
+    first_suffix = "_1" if multi else ""
     log.info(
         "To print+cut: pixcut_cli.py send --jpg %s --plt %s",
-        out_dir / "layout.jpg",
-        out_dir / "layout.plt",
+        out_dir / f"layout{first_suffix}.jpg",
+        out_dir / f"layout{first_suffix}.plt",
     )
 
 
@@ -669,10 +684,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap_query.add_argument("--no-auto-detect", dest="auto_detect", action="store_false", help="disable auto-detect")
     ap_query.add_argument("--interface", type=int, default=None, help="USB interface index (default: 0)")
     ap_query.add_argument(
-        "--out-ep", type=int, default=None, help="bulk OUT endpoint address (default: 0x01)"
+        "--out-ep", type=lambda x: int(x, 0), default=None, help="bulk OUT endpoint address (default: 0x01)"
     )
     ap_query.add_argument(
-        "--in-ep", type=int, default=None, help="bulk IN endpoint address (default: 0x81)"
+        "--in-ep", type=lambda x: int(x, 0), default=None, help="bulk IN endpoint address (default: 0x81)"
     )
     ap_query.add_argument("--timeout-ms", type=int, default=None, help="USB read/write timeout")
     ap_query.add_argument(
@@ -715,8 +730,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap_printer.add_argument("--auto-detect", action="store_true", default=True, help="auto-detect PixCut device (default)")
     ap_printer.add_argument("--no-auto-detect", dest="auto_detect", action="store_false", help="disable auto-detect")
     ap_printer.add_argument("--interface", type=int, default=None, help="USB interface index (default: 0)")
-    ap_printer.add_argument("--out-ep", type=int, default=None, help="bulk OUT endpoint address (default: 0x01)")
-    ap_printer.add_argument("--in-ep", type=int, default=None, help="bulk IN endpoint address (default: 0x81)")
+    ap_printer.add_argument("--out-ep", type=lambda x: int(x, 0), default=None, help="bulk OUT endpoint address (default: 0x01)")
+    ap_printer.add_argument("--in-ep", type=lambda x: int(x, 0), default=None, help="bulk IN endpoint address (default: 0x81)")
     ap_printer.add_argument("--timeout-ms", type=int, default=None, help="USB read/write timeout")
     ap_printer.add_argument(
         "--resume",
@@ -737,8 +752,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap_job.add_argument("--auto-detect", action="store_true", default=True, help="auto-detect PixCut device (default)")
     ap_job.add_argument("--no-auto-detect", dest="auto_detect", action="store_false", help="disable auto-detect")
     ap_job.add_argument("--interface", type=int, default=None, help="USB interface index")
-    ap_job.add_argument("--out-ep", type=int, default=None, help="bulk OUT endpoint address")
-    ap_job.add_argument("--in-ep", type=int, default=None, help="bulk IN endpoint address")
+    ap_job.add_argument("--out-ep", type=lambda x: int(x, 0), default=None, help="bulk OUT endpoint address")
+    ap_job.add_argument("--in-ep", type=lambda x: int(x, 0), default=None, help="bulk IN endpoint address")
     ap_job.add_argument("--timeout-ms", type=int, default=None, help="USB read/write timeout")
     ap_job.add_argument("--log-dir", type=Path, help="explicit log directory")
     job_action = ap_job.add_mutually_exclusive_group(required=True)
@@ -851,8 +866,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap_probe.add_argument("--auto-detect", action="store_true", default=True, help="auto-detect PixCut device (default)")
     ap_probe.add_argument("--no-auto-detect", dest="auto_detect", action="store_false", help="disable auto-detect")
     ap_probe.add_argument("--interface", type=int, default=None, help="USB interface index (default: 0)")
-    ap_probe.add_argument("--out-ep", type=int, default=None, help="bulk OUT endpoint address (default: 0x01)")
-    ap_probe.add_argument("--in-ep", type=int, default=None, help="bulk IN endpoint address (default: 0x81)")
+    ap_probe.add_argument("--out-ep", type=lambda x: int(x, 0), default=None, help="bulk OUT endpoint address (default: 0x01)")
+    ap_probe.add_argument("--in-ep", type=lambda x: int(x, 0), default=None, help="bulk IN endpoint address (default: 0x81)")
     ap_probe.add_argument(
         "--data-interface",
         type=int,

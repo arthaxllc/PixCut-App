@@ -328,11 +328,14 @@ def convert_svg_to_plt(
             continue
         if getattr(element, "visibility", "visible") == "hidden":
             continue
-        if getattr(element, "stroke", None) is None:
+        if getattr(element, "values", {}).get("display") == "none":
+            continue
+        stroke = getattr(element, "stroke", None)
+        if stroke is None or getattr(stroke, "value", stroke) is None:
             continue
         if getattr(element, "transform", None):
             element = element * element.transform
-        color = _color_hex(getattr(element, "stroke", None))
+        color = _color_hex(stroke)
         new_polys = flatten_element(element, tolerance)
         polylines_raw.extend(new_polys)
         colors_raw.extend([color] * len(new_polys))
