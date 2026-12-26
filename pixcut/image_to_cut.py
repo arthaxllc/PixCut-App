@@ -375,10 +375,11 @@ def _pack(
       placed  : [(item_idx, x, y), ...]  where (x, y) is top-left of effective footprint
       overflow: [item_idx, ...]          items that did not fit
     """
-    # Initial free rect inset by padding on all edges, plus an extra left margin.
+    # Reserve the extra horizontal margin on both sides so the later centering
+    # pass can shift the group right without pushing its right edge off-canvas.
     left = padding + left_margin_px
     free: List[_Rect] = [
-        (left, padding, canvas_w - left - padding, canvas_h - 2 * padding)
+        (left, padding, canvas_w - left - padding - left_margin_px, canvas_h - 2 * padding)
     ]
     placed: List[Tuple[int, int, int]] = []
     overflow: List[int] = []
@@ -444,19 +445,20 @@ def _center_shift(
     items: List["_Item"],
     canvas_w: int,
     padding: int,
+    left_margin_px: int = 0,
 ) -> int:
     """Return the X pixel offset needed to center the packed content horizontally.
 
-    Computes the right edge of the bounding box of all placed items, then
-    shifts the group so it sits in the middle of the canvas (ignoring any
-    left_margin_px that was baked into the packer's initial free rect).
+    Centers the packed group in the padded canvas, then applies the configured
+    extra left margin as a full offset.
     """
     if not placements:
         return 0
+    left_edge = min(px for _idx, px, _py in placements)
     right_edge = max(px + items[idx].effective_w for idx, px, _py in placements)
-    content_w = right_edge - padding  # strip the leading padding from the left
-    shift = (canvas_w - content_w) // 2 - padding
-    return max(0, shift)
+    content_w = right_edge - left_edge
+    target_left = padding + (canvas_w - 2 * padding - content_w) // 2 + left_margin_px
+    return target_left - left_edge
 
 
 # ---------------------------------------------------------------------------
@@ -606,7 +608,7 @@ def process_images(
     left_margin_px = int((left_margin_mm / MM_PER_INCH) * dpi)
     min_area_px = (min_area_mm2 / (MM_PER_INCH ** 2)) * (dpi ** 2)
     # Max image dimensions: canvas minus padding, margin halo, and extra left margin
-    max_item_w = canvas_w_px - 2 * padding_px - 2 * margin_offset - left_margin_px
+    max_item_w = canvas_w_px - 2 * padding_px - 2 * margin_offset - 2 * left_margin_px
     max_item_h = canvas_h_px - 2 * padding_px - 2 * margin_offset
 
     # Load and prepare all images
@@ -664,7 +666,7 @@ def process_images(
     while remaining_indices:
         batch = [items[i] for i in remaining_indices]
         placements, overflow_local = _pack(batch, canvas_w_px, canvas_h_px, padding_px, left_margin_px)
-        shift_x = _center_shift(placements, batch, canvas_w_px, padding_px)
+        shift_x = _center_shift(placements, batch, canvas_w_px, padding_px, left_margin_px)
         placements = [(idx, x + shift_x, y) for idx, x, y in placements]
 
         if not placements:
@@ -862,7 +864,7 @@ class LayoutCanvas:
         padding_px = int((self._padding_mm / MM_PER_INCH) * self._dpi)
         min_area_px = (self._min_area_mm2 / (MM_PER_INCH ** 2)) * (self._dpi ** 2)
         left_margin_px = int((self._left_margin_mm / MM_PER_INCH) * self._dpi)
-        max_item_w = canvas_w_px - 2 * padding_px - 2 * margin_offset - left_margin_px
+        max_item_w = canvas_w_px - 2 * padding_px - 2 * margin_offset - 2 * left_margin_px
         max_item_h = canvas_h_px - 2 * padding_px - 2 * margin_offset
 
         try:
@@ -932,7 +934,7 @@ class LayoutCanvas:
 
         placements, overflow = _pack(sorted_items, canvas_w_px, canvas_h_px, padding_px, left_margin_px)
         self._overflow_count = len(overflow)
-        shift_x = _center_shift(placements, sorted_items, canvas_w_px, padding_px)
+        shift_x = _center_shift(placements, sorted_items, canvas_w_px, padding_px, left_margin_px)
         placements = [(idx, x + shift_x, y) for idx, x, y in placements]
 
         # Build composite — transparent fill so background shows through in _build_jpeg().
