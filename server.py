@@ -433,6 +433,8 @@ async def canvas_set_count(req: CanvasSetCountRequest):
     import asyncio
     path = _resolve_sticker_path(req.name)
     if path is None:
+        if req.count <= 0:
+            return await asyncio.to_thread(_get_canvas().remove_by_name, req.name)
         raise HTTPException(404, f"Sticker not found: {req.name}")
     if req.count > 0 and (not path.is_file() or path.suffix.lower() != ".png" or not _is_png(path)):
         raise HTTPException(404, f"Sticker not found: {req.name}")

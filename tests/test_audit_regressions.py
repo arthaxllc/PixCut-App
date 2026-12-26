@@ -687,6 +687,21 @@ class KioskServerTests(unittest.TestCase):
             asyncio.run(self.server.canvas_set_count(self.server.CanvasSetCountRequest(name="dogs", count=2)))
         self.assertEqual(ctx2.exception.status_code, 404)
 
+    def test_set_count_zero_removes_selection_after_usb_sticker_is_unmounted(self):
+        usb_sticker = self.tmp_dir / "usb-stick" / "dot.png"
+        usb_sticker.parent.mkdir()
+        Image.new("RGBA", (80, 80), (255, 40, 40, 255)).save(usb_sticker, format="PNG")
+        self.server._cfg["usb"] = True
+        with mock.patch.object(self.server, "_usb_sticker_dirs", return_value=[usb_sticker.parent]):
+            name = "usb/usb-stick/dot.png"
+            asyncio.run(self.server.canvas_add(self.server.CanvasAddRequest(name=name, count=2)))
+
+        with mock.patch.object(self.server, "_usb_sticker_dirs", return_value=[]):
+            state = asyncio.run(self.server.canvas_set_count(self.server.CanvasSetCountRequest(name=name, count=0)))
+
+        self.assertEqual(state["selections"], [])
+        self.assertEqual(state["total_requested"], 0)
+
     def test_print_start_prevents_double_tap_race_and_recovers_on_finalize_error(self):
         sticker = self.stickers_dir / "dot.png"
         Image.new("RGBA", (80, 80), (255, 40, 40, 255)).save(sticker, format="PNG")

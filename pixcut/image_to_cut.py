@@ -1095,6 +1095,23 @@ class LayoutCanvas:
             self._repack()
             return self._status()
 
+    def remove_by_name(self, name: str) -> dict:
+        """Remove a selection by its display name when its source path is unavailable."""
+        with self._lock:
+            removed_keys = {
+                str(path.resolve())
+                for path, _count, _scale in self._selections
+                if self._names.get(str(path.resolve()), path.name) == name
+            }
+            if removed_keys:
+                self._selections = [
+                    item for item in self._selections if str(item[0].resolve()) not in removed_keys
+                ]
+                for key in removed_keys:
+                    self._names.pop(key, None)
+                self._repack()
+            return self._status()
+
     def set_count(self, path: Path, count: int) -> dict:
         """Set exact copy count for *path*.  Removes if count <= 0."""
         with self._lock:
