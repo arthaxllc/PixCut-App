@@ -330,6 +330,21 @@ def _is_png(path: Path) -> bool:
     except OSError:
         return False
 
+
+def _is_decodable_png(path: Path) -> bool:
+    """Return whether Pillow can decode the complete PNG, including pixel data."""
+    from PIL import Image
+
+    try:
+        with Image.open(path) as image:
+            if image.format != "PNG":
+                return False
+            image.load()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return False
+    return True
+
+
 @app.get("/api/sticker/{name:path}")
 async def serve_sticker(name: str):
     """Serve any sticker image by name, including USB and subfolder paths."""
@@ -404,6 +419,8 @@ async def canvas_add(req: CanvasAddRequest):
     path = _resolve_sticker_path(req.name)
     if path is None or not path.is_file() or path.suffix.lower() != ".png" or not _is_png(path):
         raise HTTPException(404, f"Sticker not found: {req.name}")
+    if not _is_decodable_png(path):
+        raise HTTPException(400, "Sticker PNG is invalid or corrupted.")
     try:
         state = await asyncio.to_thread(_get_canvas().add, path, req.count, req.scale, req.name)
     except Exception as exc:

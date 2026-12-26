@@ -1,6 +1,10 @@
+import asyncio
 import io
 import inspect
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
@@ -149,6 +153,32 @@ class PltRegressionTests(unittest.TestCase):
         self.assertIn("KP42", commands)
         # 0.1 mm at 40 PLT units/mm = 4 units; the reseat travel should appear.
         self.assertIn("U24,0", commands)
+
+
+class KioskInputRegressionTests(unittest.TestCase):
+    def test_canvas_add_rejects_truncated_png_with_clear_400(self):
+        import server
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            stickers_dir = Path(tmp_dir)
+            valid_png = io.BytesIO()
+            Image.new("RGBA", (32, 32), (20, 60, 80, 255)).save(valid_png, format="PNG")
+            png_bytes = valid_png.getvalue()
+            truncated_png = png_bytes[: png_bytes.index(b"IDAT") + len(b"IDAT")]
+            sticker_path = stickers_dir / "truncated.png"
+            sticker_path.write_bytes(truncated_png)
+
+            with mock.patch.dict(server._cfg, {"stickers_dir": stickers_dir, "usb": False}):
+                self.assertTrue(server._is_png(sticker_path))
+                with self.assertRaises(server.HTTPException) as raised:
+                    asyncio.run(
+                        server.canvas_add(
+                            server.CanvasAddRequest(name="truncated.png", count=1, scale=1.0)
+                        )
+                    )
+
+            self.assertEqual(raised.exception.status_code, 400)
+            self.assertEqual(raised.exception.detail, "Sticker PNG is invalid or corrupted.")
 
 
 if __name__ == "__main__":
